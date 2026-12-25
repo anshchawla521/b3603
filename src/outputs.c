@@ -56,33 +56,52 @@ void pwm_and_timer_init(void)
 
 	// Timers 1 and 2 are still off, will be turned on when output is turned on
 
-	// TIM4_CR1 = (1 << 2);
-	// TIM4_PSCR = 0x07;  // Prescaler of 128
-	// TIM4_ARR = 130;	   // 1 ms delay at 16 mhz it has to count 125 times so 255 - 125
-	// TIM4_IER = 1 << 0; // enable update interrupt
-	// TIM4_CR1 = 1 << 0; // enable counter
-
-	// CCR |= 1 << 5; // enable global interrupts
-	// __asm__("rim");
-
-	// Timer 4 is turned on
+	/* Timer 4: free-running 1 ms tick, consumed by the button handling in
+	 * main.c for debounce timing and UP/DOWN auto-repeat.
+	 *
+	 * TIM4 is an 8-bit basic timer. At 16 MHz with a /128 prescaler the
+	 * counter clock is 16000000 / 128 = 125 kHz, i.e. 8 us per count. It
+	 * counts 0..ARR inclusive then reloads, so ARR = 124 gives 125 counts
+	 * = exactly 1.000 ms.
+	 *
+	 * (The earlier draft of this block used ARR = 130, commented
+	 * "255 - 125". That is down-counter reasoning -- TIM4 counts up, so
+	 * the correct reload value is 125 - 1.)
+	 *
+	 * Global interrupts are enabled with rim in main(), after the globals
+	 * the ISR touches have been initialised.
+	 */
+	CLK_PCKENR1 |= (1 << 4); // TIM4 peripheral clock (on after reset; explicit for clarity)
+	TIM4_PSCR = 0x07;        // Prescaler 2^7 = 128  -> 125 kHz counter clock
+	TIM4_ARR = 124;          // 125 counts           -> 1.000 ms period
+	TIM4_IER = (1 << 0);     // UIE: raise an interrupt on update/overflow
+	TIM4_CR1 = (1 << 0);     // CEN: start the counter
 }
 
+/* PA3 drives both CV and CC: driven high = CC, driven low = CV, released
+ * (input) = both off. Because CR1 on an OUTPUT pin selects push-pull, bit 3
+ * must be set to drive high at all; because CR1 on an INPUT pin is the
+ * pull-up, the same bit must be CLEARED when the pin is released, or the
+ * pull-up weakly drives PA3 high and the CC LED glows with the output off.
+ * ODR/CR1 are set before DDR so the pin never drives the wrong level. */
 inline void cvcc_led_cc(void)
 {
-	PA_ODR |= (1 << 3);
-	PA_DDR |= (1 << 3);
+	PA_ODR |= (1 << 3);  // PA3 high -> CC
+	PA_CR1 |= (1 << 3);  // PA3 output: push-pull, needed to source current
+	PA_DDR |= (1 << 3);  // PA3 -> output
 }
 
 inline void cvcc_led_cv(void)
 {
-	PA_ODR &= ~(1 << 3);
-	PA_DDR |= (1 << 3);
+	PA_ODR &= ~(1 << 3); // PA3 low -> CV
+	PA_CR1 |= (1 << 3);  // PA3 output: push-pull
+	PA_DDR |= (1 << 3);  // PA3 -> output
 }
 
 inline void cvcc_led_off(void)
 {
-	PA_DDR &= ~(1 << 3);
+	PA_DDR &= ~(1 << 3); // PA3 -> input (high impedance)
+	PA_CR1 &= ~(1 << 3); // PA3 input: NO pull-up, else CC glows
 }
 
 uint16_t pwm_from_set(fixed_t set, calibrate_t *cal)

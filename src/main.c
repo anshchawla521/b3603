@@ -19,7 +19,21 @@
 #define FW_VERSION "1.0.2"
 #define MODEL "B3603"
 // #define STM8S003
-#define debug_enable
+/* debug_enable gates TWO separate things, worth knowing before re-enabling:
+ *
+ *   1. main() skips "CFG_GCR |= 1", so the SWIM debug interface stays alive
+ *      and stm8flash / OpenOCD can still reach the chip.
+ *   2. The entire body of detect_button_press() is compiled out, so the
+ *      buttons do nothing at all.
+ *
+ * Both follow from PD1 being physically shared between SWIM and button
+ * line B: you can have the SWIM debugger or the buttons, never both.
+ *
+ * Left OFF here so the buttons work. UART logging on PD5/PD6 is completely
+ * independent of SWIM and works either way, so a serial adapter is how to
+ * debug a build with the buttons live.
+ */
+// #define debug_enable
 
 #include "address_definitions.h"
 #include <string.h>
@@ -59,22 +73,41 @@ inline void iwatchdog_tick(void)
 	IWDG_KR = 0xAA; // Reset the counter
 }
 
-// void TIM4_UPD_OVF_IRQHandler() __interrupt(23)
-// {
-// 	led_cv();
-// }
+/* ---------------------------------------------------------------------
+ * Millisecond time base
+ *
+ * TIM4 is configured in pwm_and_timer_init() to overflow every 1.000 ms.
+ * This ISR is its only consumer; it just counts. The counter is 16-bit so
+ * it wraps every 65.536 s -- every user below compares *differences*,
+ * which stay correct across the wrap in unsigned arithmetic provided the
+ * interval being measured is under 65 s.
+ * ------------------------------------------------------------------ */
+volatile uint16_t systick_ms;
 
-// void led_cv(void)
-// {
-// 	__asm__("sim");
-// 	TIM4_SR &= ~1;
-// 	PC_ODR ^= 1 << 3;
-// 	// iwatchdog_tick();
-// 	// uart_write_str("tic tic");
-// 	__asm__("rim");
-// 	PA_ODR &= ~(1 << 3);
-// 	PA_DDR |= (1 << 3);
-// }
+void TIM4_UPD_OVF_IRQHandler(void) __interrupt(23)
+{
+	TIM4_SR &= ~(1 << 0); /* clear UIF, else the interrupt re-fires at once */
+	systick_ms++;
+}
+
+/* systick_ms is 16-bit on an 8-bit CPU, so a plain read can tear if the
+ * ISR lands between the two byte accesses. Mask interrupts across the
+ * read. Call only from main context -- it unconditionally re-enables
+ * interrupts on exit. */
+static uint16_t systick_get(void)
+{
+	uint16_t t;
+	__asm__("sim");
+	t = systick_ms;
+	__asm__("rim");
+	return t;
+}
+
+/* Defined further down, declared here because read_state() calls
+ * detect_button_press() before its definition. Without this the compiler
+ * falls back to an implicit declaration (SDCC warning 112). */
+void detect_button_press(void);
+void handel_display(void);
 
 void commit_output()
 {
@@ -293,8 +326,34 @@ void process_input()
 
 
 	*/
+	/* A terminal that ends lines with CRLF delivers the LF as a second, empty
+	 * line. The old code ran that through the whole strcmp chain and fell out
+	 * at "UNKNOWN COMMAND", so every command from a CRLF terminal (PuTTY, the
+	 * Arduino monitor, most of them) drew a spurious error right after its
+	 * real reply. Observed live: MODEL returned "MODEL: B3603 / DONE /
+	 * UNKNOWN COMMAND / DONE".
+	 *
+	 * Guarding uart_read_len == 0 also stops the line below writing
+	 * uart_read_buf[-1].
+	 *
+	 * Both counters MUST be cleared before returning early: the main loop
+	 * calls process_input() for as long as read_newline is set, so returning
+	 * with it still set would spin forever. */
+	if (uart_read_len == 0)
+	{
+		read_newline = 0;
+		return;
+	}
+
 	// Eliminate the CR/LF character
 	uart_read_buf[uart_read_len - 1] = 0;
+
+	if (uart_read_buf[0] == 0) /* the line carried nothing but a terminator */
+	{
+		uart_read_len = 0;
+		read_newline = 0;
+		return;
+	}
 
 	if (strcmp(uart_read_buf, "MODEL") == 0)
 	{
@@ -551,8 +610,20 @@ inline void pinout_init()
 	// PA3 is CV/CC leds, output (& input to disable)
 	PA_ODR = 0;
 	PA_DDR = (1 << 1) | (1 << 2);
-	PA_CR1 = (1 << 1) | (1 << 2) | (1 << 3);
-	PA_CR2 = (1 << 1) | (1 << 2) | (1 << 3);
+	/* Bit 3 deliberately NOT set: PA3 starts as an input and a pull-up there
+	 * weakly lights the CC LED. cvcc_led_cc()/cv() set it when PA3 becomes an
+	 * output; cvcc_led_off() clears it again. */
+	PA_CR1 = (1 << 1) | (1 << 2);
+	/* PA3 is left as an INPUT to switch the CV/CC LED off (outputs.c:95).
+	 * For an INPUT pin CR2 is NOT slope control -- it is the EXTERNAL
+	 * INTERRUPT ENABLE. Setting bit 3 here therefore armed the Port A
+	 * interrupt (IRQ3, vector 0x8014). That vector holds 82 00 00 00,
+	 * a JPF to 0x000000, so the first interrupt after rim jumped into
+	 * RAM and, with nothing to clear the flag, re-fired until the stack
+	 * was consumed. Harmless while interrupts were globally masked;
+	 * fatal once TIM4 required rim. Bit 3 is cleared below.
+	 * PA1/PA2 stay set: they are OUTPUTS, where CR2 means fast slope. */
+	PA_CR2 = (1 << 1) | (1 << 2); // PA1,PA2 outputs: fast slope. PA3: no interrupt
 
 	// PB4 is Enable control, output
 	// PB5 is CV/CC sense, input
@@ -575,8 +646,21 @@ inline void pinout_init()
 	// PD2 is Vout sense, input adc, AIN3
 	// PD3 is Vin sense, input adc, AIN4
 	// PD4 is 74HC595 DS, output
-	PD_DDR = (1 << 4);
-	PD_CR1 = (1 << 1) | (1 << 4); // For the button
+	// PD5 is UART1_TX, output push-pull
+	// PD6 is UART1_RX, input with pull-up
+	/* PD5 MUST be an output for UART1_TX to drive the line. Verified on
+	 * hardware: with PD_DDR bit 5 clear, PD_IDR bit 5 read 0 while the
+	 * USART reported TXE+TC set -- the peripheral had "sent" the bytes
+	 * but the pin was still a floating input, so nothing reached the
+	 * wire. Setting bit 5 made PD_IDR bit 5 read 1, the UART idle mark.
+	 * This is why the board had never produced any serial output.
+	 * CR1 bit 5 = push-pull (PD5 is an output); CR1 bit 6 = pull-up on
+	 * PD6 (PD6 is an input), so a disconnected RX idles high instead of
+	 * floating low and framing endless 0x00 bytes.
+	 * CR2 bit 6 is deliberately left clear: for an INPUT pin CR2 is the
+	 * external-interrupt enable, the same trap that PA3 fell into. */
+	PD_DDR = (1 << 4) | (1 << 5);
+	PD_CR1 = (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6); // button, 595 DS, TX pp, RX pu
 	PD_CR2 = (1 << 4);
 }
 
@@ -596,7 +680,14 @@ void config_load(void)
 void read_state(void)
 {
 	uint8_t tmp;
+	/* The scan in detect_button_press() reconfigures PC7/PD1 between
+	 * input and output and relies on hand-tuned settling time, so a 1 ms
+	 * tick landing in the middle of it would skew the readings. Mask
+	 * interrupts across the whole scan. Done here rather than inside the
+	 * function because that function has several early returns. */
+	__asm__("sim");
 	detect_button_press();
+	__asm__("rim");
 	// tmp = (PC_IDR & (1 << 3)) ? 1 : 0;
 	// if (state.pc3 != tmp)
 	// {
@@ -669,6 +760,20 @@ void ensure_afr0_set(void)
 	}
 }
 
+/* Give a button line time to settle before sampling it. The author found
+ * with a scope that port C's edge is far slower than port D's -- there is
+ * RC on these lines -- and worked around it in the UP phase with a
+ * repeated register write. The OK phase had no such wait, so PC7 was
+ * sampled while still high and OK was missed on most passes. volatile
+ * keeps the optimiser from deleting the loop. ~200 iterations is on the
+ * order of 100 us at 16 MHz, negligible against a sub-millisecond scan. */
+static void btn_settle(void)
+{
+	volatile uint8_t d = 200;
+	while (d--)
+		;
+}
+
 void detect_button_press()
 {
 #ifndef debug_enable
@@ -703,6 +808,7 @@ void detect_button_press()
 
 	PD_ODR &= (~(1 << 1)); // make pd1 go low push pull
 	PD_DDR |= 1 << 1;
+	btn_settle(); // let PC7 be pulled down through the OK button first
 	if ((PC_IDR & (1 << 7)) == 0)
 	{
 		// ok button press
@@ -739,43 +845,276 @@ void detect_button_press()
 #endif
 }
 
-void handel_display()
+/* ---------------------------------------------------------------------
+ * Front panel UI
+ *
+ * Behaviour follows the original B3603 user manual (Elecrow, "B3603 DC-DC
+ * Digital Control Step-down Module User Manual"):
+ *
+ *   Output OFF (standby)
+ *     SET    - if a setpoint was just changed, save it and show "----";
+ *              otherwise toggle between the voltage and current setpoint
+ *     OK     - turn the output on
+ *     UP/DN  - adjust the setpoint currently on the display
+ *
+ *   Output ON
+ *     SET    - turn the output off
+ *     OK     - cycle the displayed parameter
+ *     UP/DN  - adjust the parameter currently on the display
+ *
+ *   UP/DOWN in both states: a short press moves one step ("short press the
+ *   button can accurate regulation" in the manual), holding auto-repeats
+ *   ("long press the button can quickly regulate"), and holding longer
+ *   still multiplies the step by 10.
+ *
+ * Step sizes are the manual's stated resolution, 0.01 V and 0.001 A,
+ * which are already defined as CAP_VSTEP (10 mV) and CAP_CSTEP (1 mA).
+ * ------------------------------------------------------------------ */
+
+/* Bit positions in the low nibble of state.button_status, as set by
+ * detect_button_press(). The high nibble holds the previous scan. */
+#define BTN_SET  (1 << 0)
+#define BTN_DOWN (1 << 1)
+#define BTN_UP   (1 << 2)
+#define BTN_OK   (1 << 3)
+
+#define BTN_HITS            3    /* sightings needed before a press latches */
+#define BTN_RELEASE_MS      40   /* lines must be quiet this long to release */
+#define BTN_REPEAT_DELAY_MS 400  /* hold this long before auto-repeat starts */
+#define BTN_REPEAT_MS       40   /* auto-repeat interval: 25 steps/second */
+#define BTN_ACCEL_MS        1500 /* hold this long and each step becomes x10 */
+#define UI_SAVED_SHOW_MS    700  /* how long "----" stays on the display */
+
+/* Parameter shown while the output is ON; OK cycles through these. */
+#define UI_SHOW_VOLT  0
+#define UI_SHOW_CURR  1
+#define UI_SHOW_COUNT 2
+
+/* Which setpoint UP/DOWN act on. */
+#define UI_TGT_VOLT 0
+#define UI_TGT_CURR 1
+
+static uint8_t ui_edit_current; /* standby: 0 = voltage, 1 = current */
+static uint8_t ui_show;         /* output on: UI_SHOW_* */
+static uint8_t ui_dirty;        /* setpoint changed since the last SET */
+static uint8_t btn_debounced;   /* last accepted button bitmask */
+static uint8_t btn_cand;        /* code currently accumulating sightings */
+static uint8_t btn_cand_hits;   /* how many times btn_cand has been seen */
+static uint16_t btn_quiet_ms;   /* when the lines were last seen active */
+static uint16_t btn_press_ms;   /* when the current UP/DOWN press began */
+static uint16_t btn_repeat_ms;  /* when the next auto-repeat is due */
+static uint16_t ui_saved_ms;    /* when "----" went up; 0 = not showing */
+
+/* Debounce the raw scan and return only the buttons that have just become
+ * pressed on this call (rising edges). */
+static uint8_t buttons_update(uint16_t now)
 {
-	// debouncing u have to solve using delay wont be a good solution
-	// if ok pressed
-	if (((state.button_status & (1 << 1)) >> 1) & !((state.button_status & (1 << 5)) >> 5))
+	uint8_t raw = state.button_status & 0x0F;
+	uint8_t edges;
+
+	/* The original "raw must be unchanged for 25 ms" rule assumed the scan
+	 * reports a held button on every pass. It does not: OK is read from PC7
+	 * immediately after PD1 is driven low, and PC7 falls far more slowly than
+	 * PD1 (the same asymmetry the author found with a scope for UP), so OK is
+	 * seen only on some passes. Any miss reset the 25 ms window, which is why
+	 * OK needed holding for seconds before it latched.
+	 *
+	 * Count sightings instead: a code latches once seen BTN_HITS times, misses
+	 * in between do not matter, and release is declared only after the lines
+	 * have been quiet for BTN_RELEASE_MS. */
+	edges = 0;
+
+	if (raw != 0)
 	{
-		// single press of down
-		uart_write_str("down pressed\n");
+		if (raw == btn_cand)
+		{
+			if (btn_cand_hits < 0xFF)
+				btn_cand_hits++;
+		}
+		else
+		{
+			btn_cand = raw;
+			btn_cand_hits = 1;
+		}
+		btn_quiet_ms = now;
 	}
-	else if (((state.button_status & (1 << 0)) >> 0) & !((state.button_status & (1 << 4)) >> 4))
+	else if ((uint16_t)(now - btn_quiet_ms) >= BTN_RELEASE_MS)
 	{
-		// single press of set
-		uart_write_str("set pressed\n");
-	}
-	else if (((state.button_status & (1 << 2)) >> 2) & !((state.button_status & (1 << 6)) >> 6))
-	{
-		// single press of up
-		uart_write_str("up pressed\n");
-	}
-	else if (((state.button_status & (1 << 3)) >> 3) & !((state.button_status & (1 << 7)) >> 7))
-	{
-		// single press of ok
-		uart_write_str("ok pressed\n");
+		btn_cand = 0;
+		btn_cand_hits = 0;
+		btn_debounced = 0;
 	}
 
+	if (btn_cand_hits >= BTN_HITS && btn_cand != btn_debounced)
 	{
-		uint8_t ch1;
-		uint8_t ch2;
-		uint8_t ch3;
-		uint8_t ch4;
+		edges = btn_cand & ~btn_debounced;
+		btn_debounced = btn_cand;
+	}
+	return edges;
+}
 
-		ch1 = '0' + (state.vin / 10000) % 10;
-		ch2 = '0' + (state.vin / 1000) % 10;
-		ch3 = '0' + (state.vin / 100) % 10;
-		ch4 = '0' + (state.vin / 10) % 10;
+/* Which setpoint do UP/DOWN act on right now? */
+static uint8_t ui_target(void)
+{
+	if (!cfg_system.output)
+		return ui_edit_current ? UI_TGT_CURR : UI_TGT_VOLT;
+	return (ui_show == UI_SHOW_CURR) ? UI_TGT_CURR : UI_TGT_VOLT;
+}
 
-		display_show(ch1, 0, ch2, 1, ch3, 0, ch4, 0);
+/* Move a setpoint by mult steps, clamped to the CAP_* limits. */
+static void ui_adjust(uint8_t target, uint8_t up, uint16_t mult)
+{
+	if (target == UI_TGT_CURR)
+	{
+		uint16_t step = (uint16_t)(CAP_CSTEP * mult);
+		if (up)
+		{
+			if (cfg_output.cset > (uint16_t)(CAP_CMAX - step))
+				cfg_output.cset = CAP_CMAX;
+			else
+				cfg_output.cset += step;
+		}
+		else
+		{
+			if (cfg_output.cset < (uint16_t)(CAP_CMIN + step))
+				cfg_output.cset = CAP_CMIN;
+			else
+				cfg_output.cset -= step;
+		}
+	}
+	else
+	{
+		uint16_t step = (uint16_t)(CAP_VSTEP * mult);
+		if (up)
+		{
+			if (cfg_output.vset > (uint16_t)(CAP_VMAX - step))
+				cfg_output.vset = CAP_VMAX;
+			else
+				cfg_output.vset += step;
+		}
+		else
+		{
+			if (cfg_output.vset < (uint16_t)(CAP_VMIN + step))
+				cfg_output.vset = CAP_VMIN;
+			else
+				cfg_output.vset -= step;
+		}
+	}
+
+	ui_dirty = 1;
+	if (cfg_system.output)
+		commit_output(); /* follow the new setpoint immediately */
+}
+
+/* Render a milli-unit value: amps == 0 gives "00.00" from millivolts,
+ * amps == 1 gives "0.000" from milliamps. */
+static void ui_show_value(uint16_t milli, uint8_t amps)
+{
+	if (amps)
+		display_show('0' + (milli / 1000) % 10, 1,
+					 '0' + (milli / 100) % 10, 0,
+					 '0' + (milli / 10) % 10, 0,
+					 '0' + milli % 10, 0);
+	else
+		display_show('0' + (milli / 10000) % 10, 0,
+					 '0' + (milli / 1000) % 10, 1,
+					 '0' + (milli / 100) % 10, 0,
+					 '0' + (milli / 10) % 10, 0);
+}
+
+void handel_display(void)
+{
+	uint16_t now = systick_get();
+	uint8_t edges = buttons_update(now);
+	uint8_t held = btn_debounced;
+
+	/* ---- SET ---- */
+	if (edges & BTN_SET)
+	{
+		if (cfg_system.output)
+		{
+			/* With OK now the on/off switch, SET cycles which measurement is
+			 * shown while the output is live. It no longer closes the output:
+			 * that would make two keys do the same job and reinstate the
+			 * accidental-shutdown hazard OK was moved to avoid. */
+			ui_show++;
+			if (ui_show >= UI_SHOW_COUNT)
+				ui_show = UI_SHOW_VOLT;
+			uart_write_str("BTN SET: DISPLAY\r\n");
+		}
+		else if (ui_dirty)
+		{
+			/* Manual, step 2: a changed value is saved and "----" shown. */
+			ui_dirty = 0;
+			ui_saved_ms = now | 1; /* never 0 -- that means "not showing" */
+			config_save_output(&cfg_output);
+			uart_write_str("BTN SET: SAVED\r\n");
+		}
+		else
+		{
+			ui_edit_current = !ui_edit_current;
+			uart_write_str("BTN SET: SWITCH\r\n");
+		}
+	}
+
+	/* ---- OK ---- */
+	if (edges & BTN_OK)
+	{
+		/* Owner's request, and a deliberate change from the manual: a single
+		 * press of OK toggles the output both ways. The manual has OK turn the
+		 * output on and SET turn it off, which is the asymmetry behind the
+		 * EEVblog "how the SET key could be fatal" thread. Cycling the
+		 * displayed parameter moves to SET (below) now that OK is the switch. */
+		cfg_system.output = !cfg_system.output;
+		commit_output();
+		uart_write_str(cfg_system.output ? "BTN OK: OUTPUT ON\r\n"
+		                                 : "BTN OK: OUTPUT OFF\r\n");
+	}
+
+	/* ---- UP / DOWN, with auto-repeat ---- */
+	if (edges & (BTN_UP | BTN_DOWN))
+	{
+		btn_press_ms = now;
+		btn_repeat_ms = now + BTN_REPEAT_DELAY_MS;
+		ui_adjust(ui_target(), (edges & BTN_UP) ? 1 : 0, 1);
+	}
+	else if (held & (BTN_UP | BTN_DOWN))
+	{
+		/* Cast to signed so the comparison survives the 16-bit wrap. */
+		if ((int16_t)(now - btn_repeat_ms) >= 0)
+		{
+			uint16_t mult = ((uint16_t)(now - btn_press_ms) >= BTN_ACCEL_MS) ? 10 : 1;
+			btn_repeat_ms = now + BTN_REPEAT_MS;
+			ui_adjust(ui_target(), (held & BTN_UP) ? 1 : 0, mult);
+		}
+	}
+
+	/* ---- what goes on the display ---- */
+	if (ui_saved_ms)
+	{
+		if ((uint16_t)(now - ui_saved_ms) < UI_SAVED_SHOW_MS)
+		{
+			display_show(DISP_DASH, 0, DISP_DASH, 0, DISP_DASH, 0, DISP_DASH, 0);
+			return;
+		}
+		ui_saved_ms = 0;
+	}
+
+	if (!cfg_system.output)
+	{
+		/* Standby shows the setpoint being edited. */
+		if (ui_edit_current)
+			ui_show_value(cfg_output.cset, 1);
+		else
+			ui_show_value(cfg_output.vset, 0);
+	}
+	else
+	{
+		/* Running shows the measured output. */
+		if (ui_show == UI_SHOW_CURR)
+			ui_show_value(state.cout, 1);
+		else
+			ui_show_value(state.vout, 0);
 	}
 }
 void main()
@@ -797,6 +1136,9 @@ void main()
 	uart_write_str("\r\n" MODEL " starting: Version " FW_VERSION "\r\n");
 
 	ensure_afr0_set();
+
+	/* Globals are initialised; let the TIM4 1 ms tick start arriving. */
+	__asm__("rim");
 
 	iwatchdog_init();
 	adc_start(4);

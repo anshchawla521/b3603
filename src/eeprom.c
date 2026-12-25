@@ -21,7 +21,15 @@
 
 static uint8_t eeprom_unlock_data(void)
 {
-	if (FLASH_IAPSR & FLASH_IAPSR_DUL == 0) // if protected
+	/* Operator precedence: == binds tighter than &, so the original
+	 *     FLASH_IAPSR & FLASH_IAPSR_DUL == 0
+	 * parsed as FLASH_IAPSR & (FLASH_IAPSR_DUL == 0). FLASH_IAPSR_DUL is
+	 * (1 << 3) = 8, so (8 == 0) is 0 and the whole test was
+	 * "FLASH_IAPSR & 0" -- always false. The two unlock-key writes below
+	 * were therefore never executed, eeprom_unlock_data() always reported
+	 * failure, and every EEPROM write silently did nothing. The explicit
+	 * parentheses are the fix. */
+	if ((FLASH_IAPSR & FLASH_IAPSR_DUL) == 0) // if protected
 	{
 		FLASH_DUKR = 0xAE; // Enable the flash data writing
 		FLASH_DUKR = 0x56;

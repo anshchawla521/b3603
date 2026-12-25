@@ -1,19 +1,20 @@
-https://community.platformio.org/t/debug-support-with-stm8-s103f3p6-having-external-st-link-debugger/18563/3
-
-https://github.com/platformio/platform-ststm8/issues/44
-
-https://community.platformio.org/t/stm8-debug-no-symbols/21362/2
-
-
-https://github.com/platformio/platform-ststm8/issues/31
-
-https://github.com/platformio/platform-ststm8/pull/38
-
-https://github.com/platformio/platformio-vscode-ide/issues/1574
-
 # Yet another alternate firmware b3603 powersupply
 
 This firmware is an attempt to complete the b3603 firmware written by baruch.
+
+## Documentation
+
+Deep-dive docs written while bringing the board up on a fresh machine:
+
+| Document | Contents |
+| -------- | -------- |
+| [docs/STM8-PIN-REFERENCE.md](docs/STM8-PIN-REFERENCE.md) | How STM8 GPIO registers work, the verified pin map, `pinout_init()` decoded line by line, the two-pin/four-button scan explained, option bytes, `CFG_GCR` |
+| [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md) | Exact tool versions, how to reproduce the setup, build/flash/read commands, debugging options, how to recover a board that will not connect |
+| [docs/CHANGELOG.md](docs/CHANGELOG.md) | Detailed change history, and the required format for new entries |
+| [CLAUDE.md](CLAUDE.md) | Short orientation: hardware facts, conventions, hazards |
+
+`docs/` also contains the ST datasheet, RM0016 reference manual, the SWIM
+protocol manual and the board schematics.
 
 ## Schematics
 
@@ -129,11 +130,27 @@ Also thanks to @UsrnameTaken , would be using his b3606 code to decrease the siz
 
 ## bugs
 
-- the afr flag is not able to be set from flag as the uart_flush_writes function never returns back.
+- `ensure_afr0_set()` cannot set the AFR0 option byte. If `OPT2` bit 0 is clear the
+  unit displays `E000` forever and never attempts to program it.
+
+  > Corrected diagnosis: this was previously recorded as `uart_flush_writes()`
+  > never returning. Execution never reaches `uart_flush_writes()` at all — the
+  > `while (1)` display loop in `src/main.c:651` blocks first, so that call,
+  > `eeprom_set_afr0()` and everything after them is unreachable dead code.
+  > Set AFR0 with STVP or `stm8flash -s opt` instead.
 
 ## changes
 
-- buttons working
+- buttons working (detected and reported over UART; they do not yet change
+  voltage, current or output state — see the Button Interface section for the
+  intended behaviour)
+- documentation added, see the Documentation section above
+- buttons wired to real functions (SET/OK/UP/DOWN) per the original manual,
+  with a 1 ms TIM4 time base, 25 ms debounce and UP/DOWN auto-repeat
+- fixed an `eeprom.c` operator-precedence bug (`&` vs `==`) that made every
+  EEPROM write fail silently -- the real reason AFR0 could not be set
+- fixed the display glyph range so `-`, `E` and the other non-digit glyphs
+  render instead of coming out blank
 
 ## Functions
 
@@ -245,11 +262,50 @@ Also thanks to @UsrnameTaken , would be using his b3606 code to decrease the siz
 
 ### Button Interface
 
-- press OK button set output 1.
-- press OK button when output is on to cycle through parameters
-- press SET when output on to turn off output
-- when output is on or off you can change voltage/current values using up and down buttons.
-- for change of settings like OCP , OVP , default output state use the UART protocol
+Implemented to match the original B3603 user manual. Full reasoning, register
+details and what is still untested are in [docs/CHANGELOG.md](docs/CHANGELOG.md).
+
+**Output OFF (standby)** -- the display shows the setpoint being edited:
+
+| Button | Action |
+| ------ | ------ |
+| OK | Turn the output **on**. |
+| SET | Toggle between the voltage setpoint `00.00` and the current setpoint `0.000`. If the value was just changed, SET saves it instead and shows `----`. |
+| UP / DOWN | Adjust the setpoint shown. |
+
+**Output ON** -- the display shows the measured output:
+
+| Button | Action |
+| ------ | ------ |
+| OK | Turn the output **off**. |
+| SET | Cycle the displayed parameter (voltage, current). |
+| UP / DOWN | Adjust the parameter shown, applied immediately. |
+
+**UP / DOWN stepping**, following the manual's *"short press ... accurate
+regulation, long press ... quickly regulate"*:
+
+| Phase | Step |
+| ----- | ---- |
+| Single press | 1 step -- 10 mV or 1 mA |
+| Held past 400 ms | 1 step every 40 ms (25/s) |
+| Held past 1.5 s | 10 steps every 40 ms (2.5 V/s) |
+
+A press latches once the scan has seen it three times and releases after the
+lines are quiet for 40 ms, so one press registers once. Counting sightings
+rather than demanding an unbroken 25 ms made OK responsive: it shares PC7 with
+a slow edge and is missed on some scan passes.
+
+> **This deviates from the original manual, deliberately.** The manual has OK
+> turn the output on and *SET* turn it off -- the asymmetry behind the EEVblog
+> thread in [docs/links](docs/links), "how the SET key could be fatal". Here a
+> single press of **OK toggles the output both ways**, and cycling the displayed
+> measurement moves to SET. SET never closes the output.
+
+Not implemented (no room -- 373 bytes of flash remain): the power and capacity
+display positions, the 10 memory slots (`SA.-n` / `Lo.-n`), the three power-up
+special functions, and automatic parameter cycling.
+
+For settings like OCP, OVP and the default output state, use the UART protocol.
 
 ### UART Interface
 
@@ -419,3 +475,15 @@ Reports all state variables:
   on non-trivial change (i.e. apply hysteresis so minutiae errors are not
   noisy)
 - add AWG for voltag or current
+
+## References
+
+PlatformIO STM8 debugging threads and issues (these are why source-level
+debugging with SDCC does not work — see [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md) section 6):
+
+- <https://community.platformio.org/t/debug-support-with-stm8-s103f3p6-having-external-st-link-debugger/18563/3>
+- <https://community.platformio.org/t/stm8-debug-no-symbols/21362/2>
+- <https://github.com/platformio/platform-ststm8/issues/31>
+- <https://github.com/platformio/platform-ststm8/issues/44>
+- <https://github.com/platformio/platform-ststm8/pull/38>
+- <https://github.com/platformio/platformio-vscode-ide/issues/1574>

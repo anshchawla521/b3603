@@ -27,7 +27,7 @@ uint8_t pending_display_data[4];
 uint8_t pending_update;
 uint16_t timer;
 
-static const int8_t display_number[18] = {
+static const uint8_t display_number[18] = {
 	0xFC, // '0'
 	0x60, // '1'
 	0xDA, // '2'
@@ -102,7 +102,12 @@ void display_refresh(void)
 	{
 		memcpy(display_data, pending_display_data, sizeof(display_data));
 		pending_update = 0;
-		timer = 1500; // 1/2 of a second, approximately
+		/* Minimum interval between visible display updates, counted in
+		 * display_refresh() calls (~3 kHz, so ~0.33 ms each).  1500 gave
+		 * ~0.5 s, which is too sluggish to watch a setpoint move while
+		 * holding UP/DOWN; 450 is ~0.15 s and still slow enough to stay
+		 * readable. */
+		timer = 450;
 	}
 
 	display_word(digit | display_data[i]);
@@ -115,7 +120,11 @@ uint8_t convert_char_to_displaycode(uint8_t ch, uint8_t dot)
 {
 	if (dot)
 		dot = 1;
-	if (ch >= '0' && ch <= '9')
+	/* Indices 0..17 are valid (digits plus the V A E C S P L - glyphs).
+	 * The previous guard stopped at '9', so every non-digit glyph rendered
+	 * as a blank -- including the 'E' of the E000 AFR0 error, which is
+	 * emitted as display_show('0' + 12, ...). */
+	if (ch >= '0' && ch <= (uint8_t)('0' + 17))
 		return display_number[ch - '0'] | dot;
 	return dot;
 }
