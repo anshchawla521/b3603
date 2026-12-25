@@ -160,6 +160,9 @@ directions at 38400 8N1. TX and RX needed swapping at the adapter. `RSTATUS`
 and `CONFIG` are the quickest way to see what the board thinks, and
 `docs/UART-PROTOCOL.md` documents the whole command set.
 
+All four buttons are confirmed on hardware, hold-to-repeat and its 10x
+acceleration included.
+
 **Watching buttons over serial:** only SET and OK print anything. UP and DOWN
 are silent by design -- hold-to-repeat would flood the link at ~25 lines/s -- so
 confirm them by reading `CONFIG` and comparing `VSET`/`CSET`, not by waiting

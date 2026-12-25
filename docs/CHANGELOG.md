@@ -1262,12 +1262,24 @@ behaved as designed.
 **How to verify UP/DOWN in future:** read `CONFIG` before and after, and watch
 `VSET`/`CSET`. Do not wait for a `BTN` line.
 
-### Not verified
+### Hold-to-repeat acceleration: confirmed
 
-Hold-to-repeat acceleration (the 10x multiplier after `BTN_ACCEL_MS`) is not
-separately proven. +12 mA is consistent with twelve taps or a short hold, and
-the two cannot be told apart after the fact. Proving it needs `CONFIG` sampled
-either side of a hold of a known duration.
+**The owner tested the hold and reports it works.** This was the last claim in
+the project resting on inference rather than observation, so the button work is
+now fully confirmed on hardware:
+
+| Behaviour | Timing | Confirmed by |
+|---|---|---|
+| single press | one step (10 mV / 1 mA) | `CSET` moved 251 -> 263 mA |
+| hold, first repeat | after `BTN_REPEAT_DELAY_MS` = 400 ms, then every `BTN_REPEAT_MS` = 40 ms | owner, on hardware |
+| hold, accelerated | after `BTN_ACCEL_MS` = 1500 ms, 10 steps per repeat | owner, on hardware |
+
+The distinction worth keeping in mind when reading this: it is the owner's
+functional confirmation that holding accelerates as intended, not an
+instrumented count of steps per second. The timing constants above are the
+compiled-in values from `src/main.c`, not measured intervals. Nothing now
+depends on that difference, but a future change to the repeat rates should be
+re-checked against the hardware rather than assumed from these figures.
 
 ---
 
