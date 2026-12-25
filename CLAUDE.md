@@ -137,6 +137,10 @@ Full command set in `docs/TOOLCHAIN.md`.
   (`OPT0 = 0x00`), so there is no reason to.
 - **Never run `-w` without taking an `-r` dump first**, and say so before doing
   it.
+- **Ask before every `git push`, every time.** Committing is local and
+  reversible, so commit freely; pushing publishes to a public GitHub repository
+  and is the owner's call. A previous "push it" does not carry over to the next
+  commit, however routine the change.
 - Distinguish verified from assumed in anything you report. Hardware claims
   should come from a datasheet section, a register read, or an observed command
   output — not recollection.
