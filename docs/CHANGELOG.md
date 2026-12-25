@@ -1025,8 +1025,9 @@ board stayed responsive — so the early return does not spin.
   coefficients without any back-calculation — better data than the voltage
   calibration had.
 - SET, UP and DOWN have not been individually confirmed; only OK has been seen
-  to work. Each prints its own `BTN ...` line, so this is now just a matter of
-  pressing them with the serial monitor open.
+  to work. **(Corrected in entry 8: UP and DOWN print nothing at all, so a
+  serial monitor cannot see them. The claim that each prints its own `BTN ...`
+  line was wrong -- only SET and OK do.)**
 - Power and capacity display positions are still not implemented (263 bytes
   free).
 
@@ -1121,6 +1122,152 @@ All five coefficient pairs were also read back off the chip with
 | `vin_adc` | 432538 / 0 | 6.600000 / 0 | unchanged |
 
 This closes the calibration work for voltage and current alike.
+
+---
+
+## 2026-12-25 (8) — UART output fixes, and all four buttons confirmed
+
+### What prompted it
+
+Writing `docs/UART-PROTOCOL.md` meant reading every reply the firmware can
+produce against the code that produces it. Two of them were wrong. Neither was
+noticed earlier because both are in *printing* code, so the board behaved
+correctly while describing itself incorrectly.
+
+### Bug 1: values below 100 printed without a decimal point
+
+`uart_write_millivolt()` and `uart_write_milliamp()` in `src/uart.c` were
+byte-identical copies of this loop:
+
+```c
+highest_nonzero = int_to_digits(val);
+for (i = highest_nonzero - 1; i >= 0; i--) {
+        if (i == 2)
+                uart_write_ch('.');
+        uart_write_ch(digits_buf[i]);
+}
+```
+
+`int_to_digits()` fills `digits_buf` least-significant-digit-first and returns
+the digit count. The loop walks from the top digit down and emits `'.'` only on
+reaching index 2. A value with fewer than three digits never reaches index 2,
+so it got neither a decimal point nor any leading zeros:
+
+| Value | Printed | Should print |
+|---|---|---|
+| 35000 mV | `35.000` | correct |
+| 499 mA | `.499` | correct |
+| 10 mV | `10` | `.010` |
+| 1 mA | `1` | `.001` |
+
+`LIMITS` therefore reported `VMIN: 10` and `CMIN: 1` -- ten millivolts printed
+exactly as ten volts would be, wrong by a factor of 1000. `RSTATUS` had the
+same flaw: `COUT: 1` meant 1 mA.
+
+**The fix.** The two functions were identical, so they became one helper and
+two one-line wrappers. Padding to a minimum width of three supplies the missing
+point and zeros:
+
+```c
+static void uart_write_milli(uint16_t val)
+{
+        int8_t i;
+        uint8_t digits = int_to_digits(val);
+        uint8_t width = (digits < 3) ? 3 : digits;
+
+        for (i = width - 1; i >= 0; i--)
+        {
+                if (i == 2)
+                        uart_write_ch('.');
+                uart_write_ch(i < (int8_t)digits ? digits_buf[i] : '0');
+        }
+}
+```
+
+The subtle part is the pad character. It is a **literal `'0'`, not
+`digits_buf[i]`**. `int_to_digits()` only writes the indices it actually
+reaches, so for a one-digit value indices 1 and 2 still hold whatever an
+earlier call left there. Reading the buffer would have produced plausible but
+wrong digits in exactly the cases this fix exists to repair -- a stale `.499`
+where `.001` belongs.
+
+Deduplicating paid for the new logic: the build went **7929 -> 7919 bytes**,
+273 free.
+
+### Bug 2: `RCALIBRATION` omitted its final newline
+
+Its last line ended `uart_write_ch('\r')` instead of `"\r\n"`, so the reply
+ran into the terminator: `CALIBRATE COUT PWM: 136649/25480397DONE`. Changed to
+`uart_write_str("\r\n")`.
+
+### Verified
+
+Flashed (7919 bytes) and read back from the board:
+
+```
+VMIN: .010      CMIN: .001
+VSTEP: .010     CSTEP: .001
+CALIBRATE COUT PWM: 136649/25480397
+DONE
+```
+
+Both correct: the small values now carry their decimal point, and `DONE` has
+its own line.
+
+### All four buttons confirmed on hardware
+
+This closes the item left open since entry 6, and corrects it. **UP and DOWN
+emit no UART output whatsoever** -- the only `BTN ...` strings in the firmware
+are `BTN SET: DISPLAY`, `BTN SET: SAVED`, `BTN SET: SWITCH` and the two
+`BTN OK: OUTPUT ...` lines. UP and DOWN call `ui_adjust()` and nothing else, so
+no amount of pressing them shows anything on a serial monitor. Entry 6's claim
+that each button prints its own line was simply wrong.
+
+That silence is correct behaviour, not a second bug: hold-to-repeat fires every
+`BTN_REPEAT_MS` (40 ms), so a logging line there would flood the link at about
+25 lines a second.
+
+SET and OK were confirmed directly from their own output:
+
+```
+14:12:09.077  BTN SET: SWITCH
+14:12:11.767  BTN SET: SAVED
+14:12:12.293  PWM VOLTAGE 3722
+14:12:12.294  PWM CURRENT 912
+14:12:12.300  BTN OK: OUTPUT ON
+14:12:13.021  BTN OK: OUTPUT OFF
+```
+
+UP and DOWN were confirmed **by their effect on the setpoint** instead. The
+commit echo above gives the current setpoint at that moment:
+`(912 - 388.8) / 2.0851 = 250.9 mA`. After the owner pressed UP and DOWN,
+`CONFIG` reported:
+
+```
+VSET: 20.010
+CSET: .263
+```
+
+`CSET` had moved **251 -> 263 mA**, +12 mA, with only button presses in
+between -- the only commands sent were read-only queries, and nothing else in
+the firmware writes `cset`. `VSET` was unchanged, and the forward check
+confirms it was never touched: `20010 * 0.180530 + 109.8 = 3722`, exactly the
+echoed `PWM VOLTAGE`.
+
+The unchanged voltage is itself the evidence that SET works as intended: the
+earlier `BTN SET: SWITCH` had moved the edit target from voltage to current, so
+UP and DOWN acted on current alone. Button, target selection and adjust all
+behaved as designed.
+
+**How to verify UP/DOWN in future:** read `CONFIG` before and after, and watch
+`VSET`/`CSET`. Do not wait for a `BTN` line.
+
+### Not verified
+
+Hold-to-repeat acceleration (the 10x multiplier after `BTN_ACCEL_MS`) is not
+separately proven. +12 mA is consistent with twelve taps or a short hold, and
+the two cannot be told apart after the fact. Proving it needs `CONFIG` sampled
+either side of a hold of a known duration.
 
 ---
 

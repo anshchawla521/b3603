@@ -63,7 +63,7 @@ is worth knowing about when a command appears to do nothing.
 | `CONFIG` | `OUTPUT:`, `VSET:`, `CSET:`, `VSHUTDOWN:`, `CSHUTDOWN:` |
 | `STATUS` | `OUTPUT:`, measured `VIN:`/`VOUT:`/`COUT:`, `CONSTANT:` |
 | `RSTATUS` | as `STATUS` plus the **raw ADC counts** for each channel |
-| `LIMITS` | `VMIN: 10`, `VMAX: 35.000`, `VSTEP: 10`, `CMIN: 1`, `CMAX: 3.000`, `CSTEP: 1` -- see the formatting bug below |
+| `LIMITS` | `VMIN: .010`, `VMAX: 35.000`, `VSTEP: .010`, `CMIN: .001`, `CMAX: 3.000`, `CSTEP: .001` |
 | `CALIBRATION` | the five coefficient pairs, human readable |
 | `RCALIBRATION` | the same as raw integers, `a/b` per line, which is what `CAL*` expects back |
 
@@ -201,47 +201,47 @@ The method used in `docs/CHANGELOG.md` entries 5 and 7:
 Step 2's `RSTATUS` is the part worth not skipping: with real counts the display
 fit needs no inference at all.
 
-## Two known output bugs
+## Two output bugs, found and fixed
 
-Both found while writing this document, by checking the board's replies against
-`src/uart.c`. **Neither is fixed yet** -- they affect only what the board
-prints, not what it does.
+Both were found while writing this document, by checking the board's replies
+against `src/uart.c`, and **both are now fixed and verified on hardware**. They
+affected only what the board printed, never what it did. Recorded in full as
+entry 8 of `docs/CHANGELOG.md`.
 
-### Values below 100 print without a decimal point
+### Values below 100 printed without a decimal point
 
-`uart_write_millivolt()` walks the digits from the most significant down and
-emits `'.'` only when it reaches index 2:
+`uart_write_millivolt()` emitted `'.'` only on reaching digit index 2, so a
+value with fewer than three digits got neither a decimal point nor leading
+zeros. `VMIN: 10` meant ten **millivolts** while printing exactly as ten volts
+would -- out by a factor of 1000 -- and `COUT: 1` in an `RSTATUS` dump was 1 mA.
 
-```c
-for (i = highest_nonzero - 1; i >= 0; i--) {
-        if (i == 2)
-                uart_write_ch('.');
-        uart_write_ch(digits_buf[i]);
-}
-```
+Fixed by padding to a minimum width of three. The two writers were
+byte-identical, so they were folded into one `uart_write_milli()` helper, which
+made the build 10 bytes *smaller*. The pad character is a literal `'0'` rather
+than a read from `digits_buf`, because `int_to_digits()` only writes the indices
+it reaches and higher ones can hold stale digits from an earlier call.
 
-A value with fewer than three digits never reaches index 2, so no point is
-printed and no leading zeros are supplied:
+### `RCALIBRATION` omitted its final newline
 
-| Value | Prints | Should be |
-|---|---|---|
-| 35000 mV | `35.000` | correct |
-| 499 mA | `.499` | correct |
-| 10 mV | **`10`** | `.010` |
-| 1 mA | **`1`** | `.001` |
+Its last line ended with a bare `'\r'`, so the reply ran into the terminator:
+`...25480397DONE`. Now `"\r\n"`.
 
-So `VMIN: 10` means ten **millivolts**, not ten volts -- out by a factor of
-1000. Anything parsing these replies will misread small values, and `COUT: 1`
-in an `RSTATUS` dump is 1 mA for the same reason.
+## Watching the buttons
 
-### `RCALIBRATION` omits the final newline
-
-Its last line ends with `uart_write_ch('\r')` instead of `"\r\n"`, so the reply
-runs straight into the `DONE`:
+Only **SET** and **OK** produce UART output:
 
 ```
-CALIBRATE COUT PWM: 136649/25480397DONE
+BTN SET: DISPLAY        BTN OK: OUTPUT ON
+BTN SET: SAVED          BTN OK: OUTPUT OFF
+BTN SET: SWITCH
 ```
 
-Both are small fixes, but they are changes to code and have deliberately been
-kept out of the commit that adds this document.
+**UP and DOWN print nothing at all.** They call `ui_adjust()` and nothing else,
+so a serial monitor shows no trace of them however long you press. This is
+deliberate: hold-to-repeat fires every 40 ms, which would flood the link at
+roughly 25 lines a second.
+
+To confirm UP or DOWN, read `CONFIG` before and after and compare `VSET` /
+`CSET`. Remember that SET chooses which of the two they act on, so check the
+one that is actually selected -- pressing UP after a `BTN SET: SWITCH` moves
+`CSET` and leaves `VSET` untouched.

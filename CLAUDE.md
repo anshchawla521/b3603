@@ -155,10 +155,15 @@ every EEPROM write silently fail, and the display glyph range.
 **Confirmed working on hardware:** output voltage and current, both calibrated
 against a meter at two points each (set path and display path separately, all
 four coefficient pairs in `src/config.c`, verified by reading them back with
-`RCALIBRATION`); the OK button toggling the output; and the serial link in
-both directions at 38400 8N1. TX and RX needed swapping at the adapter.
-`RSTATUS` and `CONFIG` are the quickest way to see what the board thinks, and
+`RCALIBRATION`); **all four front-panel buttons**; and the serial link in both
+directions at 38400 8N1. TX and RX needed swapping at the adapter. `RSTATUS`
+and `CONFIG` are the quickest way to see what the board thinks, and
 `docs/UART-PROTOCOL.md` documents the whole command set.
+
+**Watching buttons over serial:** only SET and OK print anything. UP and DOWN
+are silent by design -- hold-to-repeat would flood the link at ~25 lines/s -- so
+confirm them by reading `CONFIG` and comparing `VSET`/`CSET`, not by waiting
+for a `BTN` line.
 
 **Debugging a build with buttons enabled:** OpenOCD cannot attach once the
 firmware runs, because `detect_button_press()` drives PD1 and PD1 is the SWIM

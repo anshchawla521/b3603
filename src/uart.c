@@ -143,34 +143,42 @@ void uart_write_int32(uint32_t val)
 	}
 }
 
-void uart_write_milliamp(uint16_t val)
+/* Shared by the millivolt and milliamp writers, which were byte-identical
+ * copies. Both print a value in thousandths, so three fraction digits.
+ *
+ * The bug this fixes: the loop started at the most significant digit and
+ * emitted '.' only on reaching index 2, so a value with fewer than three
+ * digits never got a decimal point and no leading zeros were supplied.
+ * 10 mV printed as "10" -- indistinguishable from 10 V, out by a factor of
+ * 1000 -- and 1 mA printed as "1". Observed as "VMIN: 10" and "CMIN: 1" in
+ * the LIMITS reply.
+ *
+ * Padding to a width of 3 fixes it. The pad character is written as a literal
+ * '0' rather than read from digits_buf, because int_to_digits() only writes
+ * the indices it actually reaches: anything above the digit count can still
+ * hold stale data from an earlier call. */
+static void uart_write_milli(uint16_t val)
 {
 	int8_t i;
-	uint8_t highest_nonzero;
+	uint8_t digits = int_to_digits(val);
+	uint8_t width = (digits < 3) ? 3 : digits;
 
-	highest_nonzero = int_to_digits(val);
-
-	for (i = highest_nonzero - 1; i >= 0; i--)
+	for (i = width - 1; i >= 0; i--)
 	{
 		if (i == 2)
 			uart_write_ch('.');
-		uart_write_ch(digits_buf[i]);
+		uart_write_ch(i < (int8_t)digits ? digits_buf[i] : '0');
 	}
+}
+
+void uart_write_milliamp(uint16_t val)
+{
+	uart_write_milli(val);
 }
 
 void uart_write_millivolt(uint16_t val)
 {
-	int8_t i;
-	uint8_t highest_nonzero;
-
-	highest_nonzero = int_to_digits(val);
-
-	for (i = highest_nonzero - 1; i >= 0; i--)
-	{
-		if (i == 2)
-			uart_write_ch('.');
-		uart_write_ch(digits_buf[i]);
-	}
+	uart_write_milli(val);
 }
 
 void uart_write_fixed_point(uint32_t val)
